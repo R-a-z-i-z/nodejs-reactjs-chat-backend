@@ -7,7 +7,7 @@ const PubNub = require("pubnub");
 const app = express();
 app.use(express.json());
 
-// Build the CORS allowlist from env, with local dev as a fallback
+// Read comma separated origins from env, default to local dev
 const corsFromEnv = (process.env.CORS_ORIGIN || "")
   .split(",")
   .map((s) => s.trim())
@@ -16,14 +16,10 @@ const corsFromEnv = (process.env.CORS_ORIGIN || "")
 app.use(
   cors({
     origin: function (origin, cb) {
-      // allow health checks and curl
-      if (!origin) return cb(null, true);
-
-      // allowlist from env, or default to Vite dev
+      if (!origin) return cb(null, true); // allow health checks and curl
       const allowlist = corsFromEnv.length
         ? corsFromEnv
         : ["http://localhost:5173"];
-
       if (allowlist.includes(origin)) return cb(null, true);
       return cb(new Error("Not allowed by CORS: " + origin));
     },
@@ -31,27 +27,31 @@ app.use(
   })
 );
 
-const {
-  PUBNUB_PUBLISH_KEY,
-  PUBNUB_SUBSCRIBE_KEY,
-  PUBNUB_SECRET_KEY, // server only
-} = process.env;
+const { PUBNUB_PUBLISH_KEY, PUBNUB_SUBSCRIBE_KEY, PUBNUB_SECRET_KEY } =
+  process.env;
 
-if (!PUBNUB_PUBLISH_KEY || !PUBNUB_SUBSCRIBE_KEY) {
-  console.warn("Missing PubNub publish or subscribe key. Check your env vars.");
+// Create PubNub only if keys exist, so the server still boots without them
+let pubnub = null;
+try {
+  if (PUBNUB_PUBLISH_KEY && PUBNUB_SUBSCRIBE_KEY) {
+    pubnub = new PubNub({
+      publishKey: PUBNUB_PUBLISH_KEY,
+      subscribeKey: PUBNUB_SUBSCRIBE_KEY,
+      secretKey: PUBNUB_SECRET_KEY,
+      uuid: "server",
+    });
+  } else {
+    console.warn(
+      "PubNub keys missing. API will respond, but Objects writes are skipped."
+    );
+  }
+} catch (e) {
+  console.error("PubNub init failed:", e?.message || e);
 }
-
-// Create server PubNub client
-const pubnub = new PubNub({
-  publishKey: PUBNUB_PUBLISH_KEY,
-  subscribeKey: PUBNUB_SUBSCRIBE_KEY,
-  secretKey: PUBNUB_SECRET_KEY, // required for Objects writes
-  uuid: "server",
-});
 
 const CHANNEL_ID = "General";
 
-// PubNub safe UUID helper
+// PubNub-safe UUID
 function normalizeUUID(s) {
   const cleaned = String(s || "")
     .trim()
@@ -61,8 +61,7 @@ function normalizeUUID(s) {
   return cleaned || null;
 }
 
-// v7 exposed objects on client, v9 under `.objects`
-const objectsAPI = pubnub.objects || pubnub;
+const objectsAPI = pubnub?.objects || pubnub;
 
 // routes
 app.get("/health", (_req, res) => res.status(200).send("ok"));
@@ -70,49 +69,42 @@ app.get("/health", (_req, res) => res.status(200).send("ok"));
 app.post("/authenticate", async (req, res) => {
   const { username, name, avatar, custom } = req.body || {};
   const uuid = normalizeUUID(username);
-
-  if (!uuid) {
-    return res.status(400).json({ error: "username is required" });
-  }
+  if (!uuid) return res.status(400).json({ error: "username is required" });
 
   const displayName =
     String(name || username || uuid)
       .trim()
       .slice(0, 128) || uuid;
 
-  // Upsert user metadata
-  try {
-    await objectsAPI.setUUIDMetadata({
-      uuid,
-      data: {
-        name: displayName,
-        profileUrl: avatar || null,
-        custom: custom || {},
-        email: `${uuid}@chat.local`,
-      },
-    });
-  } catch (e) {
-    console.warn("setUUIDMetadata failed:", e?.status || e?.message || e);
-  }
+  if (objectsAPI) {
+    try {
+      await objectsAPI.setUUIDMetadata({
+        uuid,
+        data: {
+          name: displayName,
+          profileUrl: avatar || null,
+          custom: custom || {},
+          email: `${uuid}@chat.local`,
+        },
+      });
+    } catch (e) {
+      console.warn("setUUIDMetadata failed:", e?.status || e?.message || e);
+    }
 
-  // Upsert channel metadata
-  try {
-    await objectsAPI.setChannelMetadata({
-      channel: CHANNEL_ID,
-      data: { name: CHANNEL_ID, description: "General chat room" },
-    });
-  } catch (e) {
-    console.warn("setChannelMetadata failed:", e?.status || e?.message || e);
-  }
+    try {
+      await objectsAPI.setChannelMetadata({
+        channel: CHANNEL_ID,
+        data: { name: CHANNEL_ID, description: "General chat room" },
+      });
+    } catch (e) {
+      console.warn("setChannelMetadata failed:", e?.status || e?.message || e);
+    }
 
-  // Ensure membership
-  try {
-    await objectsAPI.setMemberships({
-      uuid,
-      channels: [{ id: CHANNEL_ID }],
-    });
-  } catch (e) {
-    console.warn("setMemberships failed:", e?.status || e?.message || e);
+    try {
+      await objectsAPI.setMemberships({ uuid, channels: [{ id: CHANNEL_ID }] });
+    } catch (e) {
+      console.warn("setMemberships failed:", e?.status || e?.message || e);
+    }
   }
 
   return res.status(200).json({
@@ -126,7 +118,7 @@ app.post("/authenticate", async (req, res) => {
   });
 });
 
-// start the server on Render's port
+// start
 const PORT = process.env.PORT || 3001;
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
