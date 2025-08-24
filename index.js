@@ -6,17 +6,39 @@ const PubNub = require("pubnub");
 
 const app = express();
 app.use(express.json());
-app.use(cors({ origin: "http://localhost:5173" })); // Vite dev origin
+
+// Build the CORS allowlist from env, with local dev as a fallback
+const corsFromEnv = (process.env.CORS_ORIGIN || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin: function (origin, cb) {
+      // allow health checks and curl
+      if (!origin) return cb(null, true);
+
+      // allowlist from env, or default to Vite dev
+      const allowlist = corsFromEnv.length
+        ? corsFromEnv
+        : ["http://localhost:5173"];
+
+      if (allowlist.includes(origin)) return cb(null, true);
+      return cb(new Error("Not allowed by CORS: " + origin));
+    },
+    credentials: true,
+  })
+);
 
 const {
   PUBNUB_PUBLISH_KEY,
   PUBNUB_SUBSCRIBE_KEY,
-  PUBNUB_SECRET_KEY, // server-only
-  PORT = 3001,
+  PUBNUB_SECRET_KEY, // server only
 } = process.env;
 
 if (!PUBNUB_PUBLISH_KEY || !PUBNUB_SUBSCRIBE_KEY) {
-  console.warn("⚠️ Missing PubNub keys in .env");
+  console.warn("Missing PubNub publish or subscribe key. Check your env vars.");
 }
 
 // Create server PubNub client
@@ -29,9 +51,7 @@ const pubnub = new PubNub({
 
 const CHANNEL_ID = "General";
 
-// ---- helpers ---------------------------------------------------------------
-
-// PubNub-safe UUID: no spaces, only [A-Za-z0-9._-], max 64 chars
+// PubNub safe UUID helper
 function normalizeUUID(s) {
   const cleaned = String(s || "")
     .trim()
@@ -44,25 +64,23 @@ function normalizeUUID(s) {
 // v7 exposed objects on client, v9 under `.objects`
 const objectsAPI = pubnub.objects || pubnub;
 
-// ---- routes ----------------------------------------------------------------
-
+// routes
 app.get("/health", (_req, res) => res.status(200).send("ok"));
 
 app.post("/authenticate", async (req, res) => {
   const { username, name, avatar, custom } = req.body || {};
-
   const uuid = normalizeUUID(username);
+
   if (!uuid) {
     return res.status(400).json({ error: "username is required" });
   }
 
-  // Friendly display name (keep raw input but constrain length)
   const displayName =
     String(name || username || uuid)
       .trim()
       .slice(0, 128) || uuid;
 
-  // 1) Upsert user metadata (non-fatal if it fails)
+  // Upsert user metadata
   try {
     await objectsAPI.setUUIDMetadata({
       uuid,
@@ -74,43 +92,29 @@ app.post("/authenticate", async (req, res) => {
       },
     });
   } catch (e) {
-    console.warn(
-      "setUUIDMetadata failed (non-fatal):",
-      e?.status || e?.message || e
-    );
+    console.warn("setUUIDMetadata failed:", e?.status || e?.message || e);
   }
 
-  // 2) Upsert channel metadata (non-fatal)
+  // Upsert channel metadata
   try {
     await objectsAPI.setChannelMetadata({
       channel: CHANNEL_ID,
       data: { name: CHANNEL_ID, description: "General chat room" },
     });
   } catch (e) {
-    console.warn(
-      "setChannelMetadata failed (non-fatal):",
-      e?.status || e?.message || e
-    );
+    console.warn("setChannelMetadata failed:", e?.status || e?.message || e);
   }
 
-  // 3) Ensure membership (requires App Context ON)
+  // Ensure membership
   try {
     await objectsAPI.setMemberships({
       uuid,
       channels: [{ id: CHANNEL_ID }],
     });
   } catch (e) {
-    // Common causes:
-    // - App Context disabled for this keyset
-    // - UUID invalid (unsanitized) — we sanitize above to avoid this
-    // - Free plan limits / transient network issues
-    console.warn(
-      "setMemberships failed (non-fatal):",
-      e?.status || e?.message || e
-    );
+    console.warn("setMemberships failed:", e?.status || e?.message || e);
   }
 
-  // Respond with the canonical id the frontend should use as PubNub uuid
   return res.status(200).json({
     message: "ok",
     user: {
@@ -122,8 +126,8 @@ app.post("/authenticate", async (req, res) => {
   });
 });
 
-// ---- start -----------------------------------------------------------------
-
+// start the server on Render's port
+const PORT = process.env.PORT || 3001;
 app.listen(PORT, () => {
-  console.log(`Server is running on http://localhost:${PORT}`);
+  console.log(`Server is running on port ${PORT}`);
 });
