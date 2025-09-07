@@ -30,6 +30,12 @@ app.use(
 const { PUBNUB_PUBLISH_KEY, PUBNUB_SUBSCRIBE_KEY, PUBNUB_SECRET_KEY } =
   process.env;
 
+if (!PUBNUB_SECRET_KEY) {
+  console.warn(
+    "[WARN] PUBNUB_SECRET_KEY is not set. DM auto-join and Objects writes may fail."
+  );
+}
+
 // Create PubNub only if keys exist, so the server still boots without them
 let pubnub = null;
 try {
@@ -37,7 +43,7 @@ try {
     pubnub = new PubNub({
       publishKey: PUBNUB_PUBLISH_KEY,
       subscribeKey: PUBNUB_SUBSCRIBE_KEY,
-      secretKey: PUBNUB_SECRET_KEY,
+      secretKey: PUBNUB_SECRET_KEY, // needed for Objects writes server-side
       uuid: "server",
     });
   } else {
@@ -127,67 +133,85 @@ app.post("/authenticate", async (req, res) => {
 });
 
 /**
- * Start a direct-message channel and add BOTH participants as members.
+ * Helper: ensure both participants are members of a DM channel and give it a label.
+ * Returns the channel id.
+ */
+async function ensureDM(a, b) {
+  const id = dmChannelId(a, b);
+  if (!id) throw new Error("invalid uuids");
+
+  if (!objectsAPI || typeof objectsAPI.setMemberships !== "function") {
+    console.warn("Objects API unavailable; cannot persist memberships.");
+    return id;
+  }
+
+  // Add both participants (idempotent)
+  await objectsAPI.setMemberships({
+    uuid: normalizeUUID(a),
+    channels: [{ id }],
+  });
+  await objectsAPI.setMemberships({
+    uuid: normalizeUUID(b),
+    channels: [{ id }],
+  });
+
+  // Friendly metadata (optional)
+  try {
+    if (typeof objectsAPI.setChannelMetadata === "function") {
+      await objectsAPI.setChannelMetadata({
+        channel: id,
+        data: {
+          name: `DM: ${normalizeUUID(a)} ↔ ${normalizeUUID(b)}`,
+          description: "1:1 direct messages",
+          type: "direct",
+        },
+      });
+    }
+  } catch (e) {
+    console.warn(
+      "setChannelMetadata(dm) failed:",
+      e?.status || e?.message || e
+    );
+  }
+
+  return id;
+}
+
+/**
+ * POST /dm/join  -> ensure both uuids are members of a direct-message channel
  * Body: { a: "<uuidA>", b: "<uuidB>" }
  * Returns: { ok: true, channel: "dm:<A>__<B>" }
+ */
+app.post("/dm/join", async (req, res) => {
+  try {
+    const { a, b } = req.body || {};
+    if (!a || !b)
+      return res.status(400).json({ error: "a and b are required" });
+    if (a === b) return res.status(400).json({ error: "cannot DM yourself" });
+
+    const channel = await ensureDM(a, b);
+    return res.json({ ok: true, channel });
+  } catch (e) {
+    console.error("/dm/join error:", e);
+    return res.status(500).json({ error: "dm join failed" });
+  }
+});
+
+/**
+ * (Alias) POST /dm/start -> same as /dm/join for backward compatibility.
  */
 app.post("/dm/start", async (req, res) => {
   try {
     const { a, b } = req.body || {};
     if (!a || !b)
-      return res.status(400).json({ error: "a and b (uuids) required" });
+      return res.status(400).json({ error: "a and b are required" });
     if (a === b) return res.status(400).json({ error: "cannot DM yourself" });
 
-    const id = dmChannelId(a, b);
-    if (!id) return res.status(400).json({ error: "invalid uuids" });
-
-    if (!objectsAPI) {
-      // We can still return the channel id so the client can proceed.
-      console.warn(
-        "Objects API unavailable; /dm/start will not persist objects."
-      );
-      return res.json({ ok: true, channel: id, warning: "objects-disabled" });
-    }
-
-    // Friendly metadata (optional, helps ChannelList show a name)
-    try {
-      if (typeof objectsAPI.setChannelMetadata === "function") {
-        await objectsAPI.setChannelMetadata({
-          channel: id,
-          data: {
-            name: `DM: ${a} & ${b}`,
-            description: "1:1 direct message",
-            type: "direct",
-          },
-        });
-      }
-    } catch (e) {
-      console.warn(
-        "setChannelMetadata(dm) failed:",
-        e?.status || e?.message || e
-      );
-    }
-
-    // Add both participants to the DM
-    try {
-      if (typeof objectsAPI.setMemberships === "function") {
-        await objectsAPI.setMemberships({
-          uuid: normalizeUUID(a),
-          channels: [{ id }],
-        });
-        await objectsAPI.setMemberships({
-          uuid: normalizeUUID(b),
-          channels: [{ id }],
-        });
-      }
-    } catch (e) {
-      console.warn("setMemberships(dm) failed:", e?.status || e?.message || e);
-    }
-
-    res.json({ ok: true, channel: id });
+    const channel = await ensureDM(a, b);
+    return res.json({ ok: true, channel });
   } catch (e) {
     console.error("/dm/start error:", e);
-    res.status(500).json({ error: "dm start failed" });
+    return res.status(500).json({ error: "dm start failed" });
   }
 });
 
