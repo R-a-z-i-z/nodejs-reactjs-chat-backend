@@ -77,6 +77,9 @@ function dmChannelId(a, b) {
 
 const objectsAPI = pubnub?.objects || pubnub;
 
+// ===== Admin token for one-time cleanup =====
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
+
 // routes
 app.get("/health", (_req, res) => res.status(200).send("ok"));
 
@@ -133,35 +136,35 @@ app.post("/authenticate", async (req, res) => {
 });
 
 /**
- * Helper: ensure both participants are members of a DM channel and give it a label.
+ * Helper: ensure both participants exist as UUIDs (required when referential integrity is ON),
+ * then ensure both are members of the DM channel, and set a friendly label.
  * Returns the channel id.
  */
 async function ensureDM(a, b) {
   const id = dmChannelId(a, b);
   if (!id) throw new Error("invalid uuids");
+  if (!objectsAPI) return id;
 
-  if (!objectsAPI || typeof objectsAPI.setMemberships !== "function") {
-    console.warn("Objects API unavailable; cannot persist memberships.");
-    return id;
+  const A = normalizeUUID(a);
+  const B = normalizeUUID(b);
+
+  // 1) Upsert both UUIDs so setMemberships won't 400 when referential integrity is enabled
+  try {
+    if (typeof objectsAPI.setUUIDMetadata === "function") {
+      await objectsAPI.setUUIDMetadata({ uuid: A, data: { name: A } });
+      await objectsAPI.setUUIDMetadata({ uuid: B, data: { name: B } });
+    }
+  } catch (e) {
+    console.warn("setUUIDMetadata(A/B) failed:", e?.status || e?.message || e);
   }
 
-  // Add both participants (idempotent)
-  await objectsAPI.setMemberships({
-    uuid: normalizeUUID(a),
-    channels: [{ id }],
-  });
-  await objectsAPI.setMemberships({
-    uuid: normalizeUUID(b),
-    channels: [{ id }],
-  });
-
-  // Friendly metadata (optional)
+  // 2) Friendly metadata (optional)
   try {
     if (typeof objectsAPI.setChannelMetadata === "function") {
       await objectsAPI.setChannelMetadata({
         channel: id,
         data: {
-          name: `DM: ${normalizeUUID(a)} ↔ ${normalizeUUID(b)}`,
+          name: `DM: ${A} ↔ ${B}`,
           description: "1:1 direct messages",
           type: "direct",
         },
@@ -172,6 +175,18 @@ async function ensureDM(a, b) {
       "setChannelMetadata(dm) failed:",
       e?.status || e?.message || e
     );
+  }
+
+  // 3) Add both participants (idempotent)
+  try {
+    await objectsAPI.setMemberships({ uuid: A, channels: [{ id }] });
+  } catch (e) {
+    console.warn("setMemberships(A) failed:", e?.status || e?.message || e);
+  }
+  try {
+    await objectsAPI.setMemberships({ uuid: B, channels: [{ id }] });
+  } catch (e) {
+    console.warn("setMemberships(B) failed:", e?.status || e?.message || e);
   }
 
   return id;
@@ -212,6 +227,81 @@ app.post("/dm/start", async (req, res) => {
   } catch (e) {
     console.error("/dm/start error:", e);
     return res.status(500).json({ error: "dm start failed" });
+  }
+});
+
+/**
+ * ===== Path A: One-time purge of a channel's members (e.g., "General") =====
+ * .env must include: ADMIN_TOKEN=super-secret-one-time-token
+ *
+ * POST /admin/clear-channel-members
+ * Body: { channel: "General" }
+ * Header: Authorization: Bearer <ADMIN_TOKEN>
+ *
+ * Implementation note:
+ * We page through members and, for each uuid, call setMemberships({ uuid, remove:[{id:channel}] }).
+ * This path works even if setChannelMembers/remove is unavailable on the SDK.
+ */
+app.post("/admin/clear-channel-members", async (req, res) => {
+  try {
+    if (!objectsAPI)
+      return res.status(501).json({ error: "Objects API disabled" });
+
+    const auth = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+    if (!ADMIN_TOKEN || auth !== ADMIN_TOKEN) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    const channel = String(req.body?.channel || "").trim();
+    if (!channel) return res.status(400).json({ error: "channel required" });
+
+    let next = undefined;
+    let totalRemoved = 0;
+
+    do {
+      const resp = await objectsAPI.getChannelMembers({
+        channel,
+        limit: 100,
+        page: next ? { next } : undefined,
+        include: { uuidFields: true },
+      });
+
+      const pageData = Array.isArray(resp?.data) ? resp.data : [];
+      if (!pageData.length) break;
+
+      // Pull UUIDs from the page
+      const uuids = pageData
+        .map((m) =>
+          typeof m?.uuid === "string"
+            ? m.uuid
+            : m?.uuid?.id || m?.user?.id || m?.id
+        )
+        .filter(Boolean);
+
+      // Remove membership for each uuid (sequentially)
+      for (const uuid of uuids) {
+        try {
+          await objectsAPI.setMemberships({ uuid, remove: [{ id: channel }] });
+          totalRemoved++;
+        } catch (e) {
+          console.warn(
+            "remove membership failed for",
+            uuid,
+            e?.status || e?.message || e
+          );
+        }
+      }
+
+      next = resp?.next; // pagination cursor
+    } while (next);
+
+    return res.json({ ok: true, removed: totalRemoved, channel });
+  } catch (e) {
+    console.error(
+      "clear-channel-members failed:",
+      e?.status || e?.message || e
+    );
+    return res.status(500).json({ error: "internal error" });
   }
 });
 
