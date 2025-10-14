@@ -239,8 +239,8 @@ app.post("/dm/start", async (req, res) => {
  * Header: Authorization: Bearer <ADMIN_TOKEN>
  *
  * Implementation note:
- * We page through members and, for each uuid, call setMemberships({ uuid, remove:[{id:channel}] }).
- * This path works even if setChannelMembers/remove is unavailable on the SDK.
+ * We page through members and remove each membership using whatever method
+ * the installed SDK supports (removeMemberships → setMemberships({remove}) → setChannelMembers({remove})).
  */
 app.post("/admin/clear-channel-members", async (req, res) => {
   try {
@@ -278,10 +278,33 @@ app.post("/admin/clear-channel-members", async (req, res) => {
         )
         .filter(Boolean);
 
-      // Remove membership for each uuid (sequentially)
+      // Remove membership for each uuid (sequentially, with SDK fallbacks)
       for (const uuid of uuids) {
         try {
-          await objectsAPI.setMemberships({ uuid, remove: [{ id: channel }] });
+          if (typeof objectsAPI.removeMemberships === "function") {
+            // Modern SDKs
+            await objectsAPI.removeMemberships({
+              uuid,
+              channels: [{ id: channel }],
+            });
+          } else if (typeof objectsAPI.setMemberships === "function") {
+            // Some older SDKs accept a `remove` array on setMemberships
+            await objectsAPI.setMemberships({
+              uuid,
+              remove: [{ id: channel }],
+            });
+          } else if (typeof objectsAPI.setChannelMembers === "function") {
+            // Channel-centric fallback (remove UUID from channel)
+            await objectsAPI.setChannelMembers({
+              channel,
+              remove: [{ uuid }],
+            });
+          } else {
+            throw new Error(
+              "No supported membership removal method on this SDK"
+            );
+          }
+
           totalRemoved++;
         } catch (e) {
           console.warn(
